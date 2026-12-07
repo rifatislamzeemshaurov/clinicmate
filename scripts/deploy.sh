@@ -28,21 +28,49 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
-# --- Load OPENAI_API_KEY from backend/.env --------------------------------
+# --- Load the LLM provider and its key from backend/.env -----------------
+# LLM_PROVIDER=openai (default) needs OPENAI_API_KEY; LLM_PROVIDER=gemini needs GEMINI_API_KEY.
+# Keys are passed to Terraform as TF_VAR_* environment variables, never written to tfvars.
 if [ ! -f "backend/.env" ]; then
-  echo "backend/.env not found - cannot read OPENAI_API_KEY."
+  echo "backend/.env not found - cannot read the LLM API key."
   exit 1
 fi
-OPENAI_KEY=$(grep -m1 '^OPENAI_API_KEY=' backend/.env | cut -d '=' -f2-)
-if [ -z "$OPENAI_KEY" ] || [ "$OPENAI_KEY" = "your_openai_api_key_here" ]; then
-  echo "OPENAI_API_KEY in backend/.env looks unset or a placeholder."
+read_env() { grep -m1 "^$1=" backend/.env | cut -d '=' -f2- | tr -d '
+'; }
+LLM_PROVIDER=$(read_env LLM_PROVIDER)
+LLM_PROVIDER=${LLM_PROVIDER:-openai}
+case "$LLM_PROVIDER" in
+  openai) KEY_NAME=OPENAI_API_KEY ;;
+  gemini) KEY_NAME=GEMINI_API_KEY ;;
+  *) echo "LLM_PROVIDER in backend/.env must be openai or gemini (got '$LLM_PROVIDER')."; exit 1 ;;
+esac
+LLM_KEY=$(read_env "$KEY_NAME")
+if [ -z "$LLM_KEY" ] || [[ "$LLM_KEY" == your_* ]]; then
+  echo "$KEY_NAME in backend/.env looks unset or a placeholder (LLM_PROVIDER=$LLM_PROVIDER)."
   exit 1
 fi
-export TF_VAR_openai_api_key="$OPENAI_KEY"
+export TF_VAR_llm_provider="$LLM_PROVIDER"
+export TF_VAR_openai_api_key="$(read_env OPENAI_API_KEY)"
+export TF_VAR_gemini_api_key="$(read_env GEMINI_API_KEY)"
+GEMINI_MODEL_ENV=$(read_env GEMINI_MODEL)
+[ -n "$GEMINI_MODEL_ENV" ] && export TF_VAR_gemini_model="$GEMINI_MODEL_ENV"
+GEMINI_GATE_MODEL_ENV=$(read_env GEMINI_GATE_MODEL)
+[ -n "$GEMINI_GATE_MODEL_ENV" ] && export TF_VAR_gemini_gate_model="$GEMINI_GATE_MODEL_ENV"
+echo "LLM provider: $LLM_PROVIDER"
 
 # --- AWS region (used for ECR login) --------------------------------------
-REGION=$(aws configure get region)
+# AWS_REGION from the environment wins over the AWS CLI profile.
+REGION=${AWS_REGION:-$(aws configure get region)}
 REGION=${REGION:-ap-south-1}
+export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION"
+
+# --- Safety: never deploy into the wrong AWS account ----------------------
+CALLER_ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+if [ -n "${AWS_ACCOUNT_ID:-}" ] && [ "$CALLER_ACCOUNT" != "$AWS_ACCOUNT_ID" ]; then
+  echo "These AWS credentials belong to account $CALLER_ACCOUNT, but AWS_ACCOUNT_ID is $AWS_ACCOUNT_ID - aborting."
+  exit 1
+fi
+echo "AWS account: $CALLER_ACCOUNT   region: $REGION"
 
 # 1. Terraform workspace select + bootstrap the ECR repo only.
 #    (The full apply further down needs an image_tag that already exists in

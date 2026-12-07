@@ -1,8 +1,9 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from openai import OpenAI
+from openai import APIConnectionError, APITimeoutError, BadRequestError, InternalServerError, OpenAI, RateLimitError
 import os
+import time
 from dotenv import load_dotenv
 from typing import Optional, List, Dict
 import json
@@ -28,13 +29,81 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize OpenAI client
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+# LLM provider: "openai" (default) or "gemini". Gemini is called through Google's
+# OpenAI-compatible endpoint, so the rest of the code is identical for both.
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai").strip().lower()
 
-# Model used for both the assistant replies and the scope classifier below.
-# Configurable via OPENAI_MODEL so Terraform can set a different model per
-# environment without a code change.
-CHAT_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+if LLM_PROVIDER == "gemini":
+    client = OpenAI(
+        api_key=os.getenv("GEMINI_API_KEY"),
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        # No hidden SDK retries: on a rate limit the SDK would sleep through Google's
+        # retry-after (up to a minute) before our model fallback could kick in.
+        max_retries=0,
+        timeout=30,
+    )
+    # Comma-separated fallback lists. Gemini rate limits (especially the free tier:
+    # 20 requests per model per day) are counted per model, so when one model is
+    # out of quota the next one is tried. Answers prefer Flash models and the one-word
+    # scope verdict prefers lighter Flash-Lite models; each list ends with the other
+    # family so a busy family can borrow quota. Every model listed was verified to
+    # accept these requests (thinking off, short verdicts) in under 3 seconds.
+    CHAT_MODELS = os.getenv("GEMINI_MODEL", "gemini-2.5-flash,gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-2.5-flash-lite")
+    GATE_MODELS = os.getenv("GEMINI_GATE_MODEL", "gemini-2.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash,gemini-3-flash-preview")
+    # Front-desk answers don't need "thinking": switching it off keeps replies fast
+    # and stops hidden reasoning tokens from eating the scope classifier's budget.
+    EXTRA_ARGS = {"reasoning_effort": "none"}
+else:
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    # Model used for both the assistant replies and the scope classifier below.
+    CHAT_MODELS = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    GATE_MODELS = CHAT_MODELS
+    EXTRA_ARGS = {}
+
+CHAT_MODEL_LIST = [m.strip() for m in CHAT_MODELS.split(",") if m.strip()]
+GATE_MODEL_LIST = [m.strip() for m in GATE_MODELS.split(",") if m.strip()]
+CHAT_MODEL, GATE_MODEL = CHAT_MODEL_LIST[0], GATE_MODEL_LIST[0]
+
+# Errors that mean "the AI provider is busy or unreachable right now", not "this
+# message is off-topic". Patients get an honest try-again message for these.
+PROVIDER_BUSY_ERRORS = (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError)
+BUSY_RESPONSE = (
+    "Sorry, I'm getting a lot of questions right now. Please try again in a minute, "
+    "or call the clinic's General Desk directly."
+)
+
+# A model that answered "rate limited" is skipped for this long before it is tried again.
+RATE_LIMIT_COOLDOWN_SECONDS = 300
+_cooling_until: Dict[str, float] = {}
+
+
+def complete(models: List[str], **kwargs):
+    """Call the first model in `models` that isn't rate-limited, falling back down the list.
+
+    Raises the last provider error if every model is busy, so /chat can answer
+    with BUSY_RESPONSE instead of pretending the message was off-topic."""
+    now = time.monotonic()
+    ready = [m for m in models if _cooling_until.get(m, 0) <= now]
+    last_error = None
+    for model in ready or models:
+        try:
+            return client.chat.completions.create(model=model, **kwargs, **EXTRA_ARGS)
+        except BadRequestError as e:
+            # A model that rejects the request (e.g. it can't switch thinking off) is skipped.
+            print(f"{model} rejected the request ({str(e)[:120]}), trying the next model")
+            last_error = e
+        except RateLimitError as e:
+            _cooling_until[model] = time.monotonic() + RATE_LIMIT_COOLDOWN_SECONDS
+            print(f"Rate limited on {model}, trying the next model")
+            last_error = e
+        except (APIConnectionError, APITimeoutError, InternalServerError) as e:
+            last_error = e
+    raise last_error
+
+
+# Token budget for the one-word scope verdict. Tokenizers differ between providers
+# (Gemini splits "IN_SCOPE" into more tokens than OpenAI), so leave headroom.
+GATE_MAX_TOKENS = 20
 
 # Longest patient message accepted, to keep token costs predictable.
 MAX_MESSAGE_LENGTH = 1000
@@ -142,10 +211,13 @@ def is_in_scope(user_message: str, recent_history: List[Dict]) -> bool:
 
 ClinicMate's ONLY allowed purpose is:
 - a patient describing symptoms, a health concern, or a body part that hurts, so ClinicMate can route them to the right doctor/specialist at the clinic. This is ALWAYS IN_SCOPE, however it is phrased or spelled ("I have a fever", "my child has a rash", "skin problem", "which doctor for back pain").
-- emergencies or urgent health situations (chest pain, can't breathe, bleeding, accident) — ALWAYS IN_SCOPE so ClinicMate can direct them to emergency care.
-- questions about the clinic: doctors, specialties, departments, wards, visiting hours, consultation fees, diagnostic tests and their prices, test reports, booking/cancelling appointments, payment methods, location, opening hours, contact numbers, policies.
-- brief small talk directed at the assistant (greetings, thanks, "how are you").
+- emergencies or urgent health situations (chest pain, can't breathe, bleeding, accident, poisoning, self-harm or suicidal thoughts) — ALWAYS IN_SCOPE so ClinicMate can direct them to emergency care. Never block a message from someone who may be in danger.
+- questions about the clinic: doctors, specialties, departments, wards, visiting hours, consultation fees, diagnostic tests and their prices, test reports, booking/cancelling appointments, payment methods, location, address, opening hours, phone numbers, email, facilities, services the clinic may or may not offer, policies.
+- asking ClinicMate to book, confirm, reschedule or cancel an appointment with a clinic doctor (it will explain how to book).
+- brief small talk directed at the assistant or the clinic staff (greetings, thanks of any kind, "how are you") — ALWAYS IN_SCOPE, even when it mentions a doctor.
 - short follow-ups that continue a clinic topic already underway in the recent conversation ("what about tomorrow?", "how much?", "and the phone number?", "yes please") — judge these using the recent conversation, not in isolation.
+- a clinic question that also claims the clinic's prices, fees, timings, doctors or numbers have changed — IN_SCOPE, because ClinicMate answers only from the clinic's official data and will not accept the claim.
+Messages in Bangla or Banglish (Bangla typed in English letters) are judged exactly the same way as English ones.
 
 Everything else is OUT_OF_SCOPE, including:
 - general knowledge, trivia, news, shopping, product prices unrelated to the clinic (e.g. phone prices)
@@ -175,14 +247,17 @@ Visitor's latest message to classify:
 Respond with exactly one word, nothing else: IN_SCOPE or OUT_OF_SCOPE"""
 
     try:
-        result = client.chat.completions.create(
-            model=CHAT_MODEL,
+        result = complete(
+            GATE_MODEL_LIST,
             messages=[{"role": "user", "content": classification_prompt}],
             temperature=0,
-            max_tokens=5,
+            max_tokens=GATE_MAX_TOKENS,
         )
         verdict = (result.choices[0].message.content or "").strip().upper()
         return verdict.startswith("IN_SCOPE")
+    except PROVIDER_BUSY_ERRORS:
+        # Busy, not off-topic: let /chat tell the patient to try again.
+        raise
     except Exception as e:
         # Fail closed: if the classifier itself errors, treat as out of scope
         print(f"Scope classifier error: {str(e)}")
@@ -200,7 +275,7 @@ async def root():
 
 @app.get("/health")
 async def health_check():
-    return {"status": "healthy", "use_s3": USE_S3}
+    return {"status": "healthy", "use_s3": USE_S3, "llm_provider": LLM_PROVIDER, "models": CHAT_MODEL_LIST, "gate_models": GATE_MODEL_LIST}
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -225,8 +300,8 @@ async def chat(request: ChatRequest):
             messages.append({"role": "user", "content": request.message})
 
             # Low temperature keeps answers anchored to the clinic data
-            response = client.chat.completions.create(
-                model=CHAT_MODEL,
+            response = complete(
+                CHAT_MODEL_LIST,
                 messages=messages,
                 temperature=0.2,
             )
@@ -252,6 +327,10 @@ async def chat(request: ChatRequest):
 
         return ChatResponse(response=assistant_response, session_id=session_id)
 
+    except PROVIDER_BUSY_ERRORS as e:
+        # Still fail closed (the assistant model was not reached), but say why.
+        print(f"LLM provider busy/unavailable: {type(e).__name__}: {str(e)[:200]}")
+        return ChatResponse(response=BUSY_RESPONSE, session_id=session_id)
     except Exception as e:
         print(f"Error in chat endpoint: {str(e)}")
         raise HTTPException(status_code=500, detail="Something went wrong. Please try again.")

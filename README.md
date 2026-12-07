@@ -9,6 +9,7 @@ Patients describe their symptoms and get the right doctor, ward, visiting hours,
 
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![OpenAI](https://img.shields.io/badge/OpenAI-412991?logo=openai&logoColor=white)
+![Google Gemini](https://img.shields.io/badge/Google_Gemini-8E75B2?logo=googlegemini&logoColor=white)
 ![Next.js](https://img.shields.io/badge/Next.js-000000?logo=nextdotjs&logoColor=white)
 ![React](https://img.shields.io/badge/React-20232A?logo=react&logoColor=61DAFB)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-06B6D4?logo=tailwindcss&logoColor=white)
@@ -74,7 +75,7 @@ flowchart LR
     ALB --> ECS[ECS Fargate<br/>FastAPI container]
     ECR[(Amazon ECR<br/>Docker image)] -.->|pull| ECS
     ECS -->|chat history| S3M[(S3<br/>conversation memory)]
-    ECS -->|guardrail + answer| OAI[OpenAI API]
+    ECS -->|guardrail + answer| OAI[OpenAI or Gemini API]
     DATA[/clinic_data.txt/] -.->|baked into image| ECS
 ```
 
@@ -112,6 +113,8 @@ These are real conversations run against the backend with the sample clinic data
 
 - **Two-stage guardrail design.** A temperature-0 scope classifier runs before the main model. A rejected message is answered with a canned reply, so prompt-injection text never reaches the model that holds the clinic data.
 - **Grounded generation.** The clinic data is injected into the system prompt on every request, and the strict rules plus low temperature (0.2) keep answers to facts in that file.
+- **Derived context, computed in code.** Who is and isn't visiting today and tomorrow is worked out from the visiting hours in the clinic's own time zone (`CLINIC_TIMEZONE`, default `Asia/Dhaka`) and injected alongside the data, so the model never has to do weekday arithmetic.
+- **Pluggable LLM provider with model fallback.** One setting (`LLM_PROVIDER`) switches between OpenAI and Google Gemini through the same OpenAI-compatible client. On Gemini, each stage has an ordered list of models: a rate-limited model is skipped and cooled down for five minutes, and if every model is busy the patient gets a polite "please try again" reply instead of an error.
 - **Structured output to rich UI.** The model returns machine-readable `Doctor | …` / `Test | …` lines, which the React UI parses into cards and price lists while plain text stays plain.
 - **Stateless containers, stateful conversations.** Chat history lives in S3 keyed by a validated UUID session, so containers can scale or restart without losing context.
 - **Infrastructure as code.** Every resource is in Terraform with isolated `dev` / `test` / `prod` workspaces, ECR lifecycle policy and least-privilege IAM.
@@ -156,12 +159,12 @@ That's it. No code changes, no retraining. The repository ships with sample data
 
 ## Quick start (local)
 
-**Prerequisites:** Python 3.12+, Node.js 20+, an OpenAI API key.
+**Prerequisites:** Python 3.12+, Node.js 20+, an OpenAI API key (or a Google Gemini key with `LLM_PROVIDER=gemini`).
 
 ```bash
 # 1. Backend
 cd backend
-cp .env.example .env              # then set OPENAI_API_KEY
+cp .env.example .env              # then set OPENAI_API_KEY (or LLM_PROVIDER=gemini + GEMINI_API_KEY)
 python -m venv .venv
 source .venv/bin/activate         # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -177,7 +180,7 @@ Open **http://localhost:3000** and ask *"I have a fever, which doctor should I s
 
 ## Deploy to AWS: one command
 
-**Prerequisites:** AWS CLI (configured with `aws configure`), Terraform ≥ 1.0, Docker Desktop running, Node.js, and `OPENAI_API_KEY` set in `backend/.env`.
+**Prerequisites:** AWS CLI (configured with `aws configure`), Terraform ≥ 1.0, Docker Desktop running, Node.js, and an LLM key in `backend/.env` (`OPENAI_API_KEY`, or `GEMINI_API_KEY` with `LLM_PROVIDER=gemini`).
 
 | | macOS / Linux / Git Bash | Windows PowerShell |
 |---|---|---|
@@ -210,7 +213,8 @@ See **[DEPLOYMENT.md](DEPLOYMENT.md)** for the full guide, troubleshooting and c
 
 ## Security & privacy
 
-- Secrets (`OPENAI_API_KEY`) live only in the git-ignored `backend/.env` and are passed to Terraform via environment variables. They are never written to `.tfvars` files.
+- Secrets (`OPENAI_API_KEY`, `GEMINI_API_KEY`) live only in the git-ignored `backend/.env` and are passed to Terraform via environment variables. They are never written to `.tfvars` files.
+- The deploy scripts refuse to run if the AWS credentials belong to a different account than `AWS_ACCOUNT_ID`.
 - Session IDs are validated as UUIDs, and messages are length-limited.
 - Conversation memory is stored in a **private** S3 bucket with all public access blocked.
 - The container runs as a non-root user.

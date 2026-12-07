@@ -21,7 +21,7 @@ Browser ──HTTPS──► CloudFront ─┬─ "/" ────────�
 | Terraform ≥ 1.0 | `terraform -version` |
 | Docker Desktop (running) | `docker info` |
 | Node.js 20+ and npm | `node -v` |
-| An OpenAI API key | — |
+| An OpenAI API key, or a Google Gemini API key | — |
 
 The AWS identity needs permission to manage ECR, ECS, EC2 (security groups, default VPC lookups), Elastic Load Balancing, IAM roles, S3, CloudFront, CloudWatch Logs and, for custom domains only, Route 53 and ACM.
 
@@ -29,13 +29,17 @@ Resources are created in the region set by `aws configure` (for example `ap-sout
 
 ## 2. Configure before deploying
 
-### 2.1 OpenAI key: `backend/.env`
+### 2.1 LLM key: `backend/.env`
 
 ```bash
 cp backend/.env.example backend/.env
 ```
 
 Set `OPENAI_API_KEY=sk-...`. This file is git-ignored. The deploy scripts read the key from here and pass it to Terraform as `TF_VAR_openai_api_key`, so it is never written into any Terraform file.
+
+To run on Google Gemini instead, set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY=...` (a Google AI Studio key). `GEMINI_MODEL` and `GEMINI_GATE_MODEL` are comma-separated fallback lists: when a model is rate-limited, the next one is used. The scripts pass these to Terraform as `TF_VAR_llm_provider`, `TF_VAR_gemini_api_key`, `TF_VAR_gemini_model` and `TF_VAR_gemini_gate_model`.
+
+Optional safety check: export `AWS_ACCOUNT_ID` (and `AWS_REGION`) before deploying, and the script aborts if your AWS credentials belong to a different account.
 
 ### 2.2 Clinic data: `backend/clinic_data.txt`
 
@@ -59,7 +63,7 @@ From the `clinicmate/` folder:
 
 What the script does, automatically:
 
-1. Verifies Docker is running and `OPENAI_API_KEY` is set.
+1. Verifies Docker is running, the key for `LLM_PROVIDER` is set, and (if `AWS_ACCOUNT_ID` is set) that the credentials belong to that account.
 2. `terraform init` and selects (or creates) the workspace for the environment.
 3. Bootstraps the ECR repository.
 4. Builds the backend Docker image and pushes it to ECR with a timestamp tag.
@@ -187,14 +191,20 @@ Costs: the ACM certificate is free, and a Route 53 hosted zone is about $0.50 / 
 | `domain_name` | `""` (CloudFront URL only) | deploy argument or tfvars |
 | `hosted_zone_name` | auto-detected | deploy script, or tfvars |
 | `include_www` | `true` (apex domains only) | tfvars |
+| `llm_provider` | `openai` | `backend/.env` `LLM_PROVIDER` → `TF_VAR_llm_provider` (`openai` or `gemini`) |
 | `openai_api_key` | — (secret) | `backend/.env` → `TF_VAR_openai_api_key` |
+| `gemini_api_key` | — (secret, Gemini only) | `backend/.env` → `TF_VAR_gemini_api_key` |
+| `gemini_model` / `gemini_gate_model` | fallback lists of Gemini models | `backend/.env` `GEMINI_MODEL` / `GEMINI_GATE_MODEL` |
+| `CLINIC_TIMEZONE` (backend env) | `Asia/Dhaka` | read by `context.py` for "today" / "tomorrow" availability; set it if the clinic is in another time zone |
 | `image_tag` | — | set by the deploy script |
 
 ## 7. Troubleshooting
 
 **"Docker doesn't seem to be running"**: start Docker Desktop, wait until it's ready, then re-run the script.
 
-**"OPENAI_API_KEY … looks unset or a placeholder"**: set a real key in `backend/.env`.
+**"OPENAI_API_KEY … looks unset or a placeholder"** (or `GEMINI_API_KEY`): set a real key in `backend/.env` for the provider named in `LLM_PROVIDER`.
+
+**The bot replies "I'm getting a lot of questions right now"**: every configured model is rate-limited. On Gemini's free tier each model allows about 20 requests a day. Enable billing on the Google AI Studio project, or switch to `LLM_PROVIDER=openai`.
 
 **Terraform prompts for `openai_api_key` or `image_tag`**: you ran raw `terraform` instead of the scripts. Use the scripts, or export `TF_VAR_openai_api_key` and pass `-var="image_tag=..."` yourself.
 

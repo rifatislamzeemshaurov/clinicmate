@@ -4,3 +4,4 @@ openai
 python-dotenv
 python-multipart
 boto3
+tzdata

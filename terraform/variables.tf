@@ -16,10 +16,40 @@ variable "environment" {
   }
 }
 
+variable "llm_provider" {
+  description = "Which LLM the backend uses: \"openai\" or \"gemini\". Set by the deploy scripts from LLM_PROVIDER in backend/.env."
+  type        = string
+  default     = "openai"
+  validation {
+    condition     = contains(["openai", "gemini"], var.llm_provider)
+    error_message = "llm_provider must be openai or gemini."
+  }
+}
+
 variable "openai_api_key" {
   description = "OpenAI API key used by the backend. Pass via TF_VAR_openai_api_key, never commit it."
   type        = string
   sensitive   = true
+  default     = ""
+}
+
+variable "gemini_api_key" {
+  description = "Google AI Studio (Gemini) API key, used when llm_provider = gemini. Pass via TF_VAR_gemini_api_key, never commit it."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "gemini_model" {
+  description = "Gemini model(s) for answers when llm_provider = gemini; comma-separated list, tried in order when one is rate-limited"
+  type        = string
+  default     = "gemini-2.5-flash,gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-2.5-flash-lite"
+}
+
+variable "gemini_gate_model" {
+  description = "Gemini model(s) for the one-word scope check when llm_provider = gemini; comma-separated fallback list"
+  type        = string
+  default     = "gemini-2.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash,gemini-3-flash-preview"
 }
 
 variable "openai_model" {

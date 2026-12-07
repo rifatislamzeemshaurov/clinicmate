@@ -299,6 +299,10 @@ resource "aws_ecs_task_definition" "api" {
         { name = "USE_S3", value = "true" },
         { name = "OPENAI_API_KEY", value = var.openai_api_key },
         { name = "OPENAI_MODEL", value = var.openai_model },
+        { name = "LLM_PROVIDER", value = var.llm_provider },
+        { name = "GEMINI_API_KEY", value = var.gemini_api_key },
+        { name = "GEMINI_MODEL", value = var.gemini_model },
+        { name = "GEMINI_GATE_MODEL", value = var.gemini_gate_model },
       ]
       logConfiguration = {
         logDriver = "awslogs"

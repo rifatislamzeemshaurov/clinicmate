@@ -40,30 +40,58 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# --- Load OPENAI_API_KEY from backend/.env -------------------------------
-# The key is never duplicated into terraform.tfvars. Terraform auto-reads
-# any TF_VAR_<name> environment variable as the value for variable <name>,
-# so setting TF_VAR_openai_api_key here is all that's needed.
+# --- Load the LLM provider and its key from backend/.env ----------------
+# LLM_PROVIDER=openai (default) needs OPENAI_API_KEY; LLM_PROVIDER=gemini needs GEMINI_API_KEY.
+# Terraform auto-reads any TF_VAR_<name> environment variable, so keys are never
+# duplicated into terraform.tfvars.
 $envFile = "backend\.env"
 if (-not (Test-Path $envFile)) {
-    Write-Host "backend\.env not found - cannot read OPENAI_API_KEY." -ForegroundColor Red
+    Write-Host "backend\.env not found - cannot read the LLM API key." -ForegroundColor Red
     exit 1
 }
-$openaiLine = Get-Content $envFile | Where-Object { $_ -match '^OPENAI_API_KEY=' } | Select-Object -First 1
-if (-not $openaiLine) {
-    Write-Host "OPENAI_API_KEY is not set in backend\.env." -ForegroundColor Red
+function Read-EnvValue([string]$Name) {
+    $line = Get-Content $envFile | Where-Object { $_ -match "^$Name=" } | Select-Object -First 1
+    if ($line) { return ($line -split '=', 2)[1].Trim() } else { return "" }
+}
+$llmProvider = Read-EnvValue "LLM_PROVIDER"
+if ([string]::IsNullOrWhiteSpace($llmProvider)) { $llmProvider = "openai" }
+$llmProvider = $llmProvider.ToLower()
+if ($llmProvider -eq "openai") { $keyName = "OPENAI_API_KEY" }
+elseif ($llmProvider -eq "gemini") { $keyName = "GEMINI_API_KEY" }
+else {
+    Write-Host "LLM_PROVIDER in backend\.env must be openai or gemini (got '$llmProvider')." -ForegroundColor Red
     exit 1
 }
-$openaiKey = ($openaiLine -split '=', 2)[1].Trim()
-if ([string]::IsNullOrWhiteSpace($openaiKey) -or $openaiKey -eq "your_openai_api_key_here") {
-    Write-Host "OPENAI_API_KEY in backend\.env looks like a placeholder, not a real key." -ForegroundColor Red
+$llmKey = Read-EnvValue $keyName
+if ([string]::IsNullOrWhiteSpace($llmKey) -or $llmKey.StartsWith("your_")) {
+    Write-Host "$keyName in backend\.env looks unset or a placeholder (LLM_PROVIDER=$llmProvider)." -ForegroundColor Red
     exit 1
 }
-$env:TF_VAR_openai_api_key = $openaiKey
+$env:TF_VAR_llm_provider = $llmProvider
+$env:TF_VAR_openai_api_key = Read-EnvValue "OPENAI_API_KEY"
+$env:TF_VAR_gemini_api_key = Read-EnvValue "GEMINI_API_KEY"
+$geminiModel = Read-EnvValue "GEMINI_MODEL"
+if (-not [string]::IsNullOrWhiteSpace($geminiModel)) { $env:TF_VAR_gemini_model = $geminiModel }
+$geminiGateModel = Read-EnvValue "GEMINI_GATE_MODEL"
+if (-not [string]::IsNullOrWhiteSpace($geminiGateModel)) { $env:TF_VAR_gemini_gate_model = $geminiGateModel }
+Write-Host "LLM provider: $llmProvider" -ForegroundColor Yellow
 
 # --- AWS region (used for ECR login) --------------------------------------
-$Region = aws configure get region
+# AWS_REGION from the environment wins over the AWS CLI profile.
+$Region = $env:AWS_REGION
+if ([string]::IsNullOrWhiteSpace($Region)) { $Region = aws configure get region }
 if ([string]::IsNullOrWhiteSpace($Region)) { $Region = "ap-south-1" }
+$env:AWS_REGION = $Region
+$env:AWS_DEFAULT_REGION = $Region
+
+# --- Safety: never deploy into the wrong AWS account ----------------------
+$callerAccount = aws sts get-caller-identity --query Account --output text
+Assert-LastExitCode "aws sts get-caller-identity"
+if (-not [string]::IsNullOrWhiteSpace($env:AWS_ACCOUNT_ID) -and $callerAccount -ne $env:AWS_ACCOUNT_ID) {
+    Write-Host "These AWS credentials belong to account $callerAccount, but AWS_ACCOUNT_ID is $($env:AWS_ACCOUNT_ID) - aborting." -ForegroundColor Red
+    exit 1
+}
+Write-Host "AWS account: $callerAccount   region: $Region" -ForegroundColor Yellow
 
 # 1. Terraform workspace select + bootstrap the ECR repo only.
 #    (The full apply further down needs an image_tag that already exists in
